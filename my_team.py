@@ -123,7 +123,7 @@ class StrategicAgent(CaptureAgent):
             total = sum(weights.values())
             self.belief[i] = {p:w/total for p,w in weights.items()}
 
-    def search(self, pos, costs, legal, home_only=False):
+    def search(self, pos, costs, legal, home_only=False, parents=None):
         """One weighted Dijkstra pass: cost and first legal action to every tile."""
         dist, first = {pos:0.0}, {}
         heap = [(0.0,pos)]
@@ -137,6 +137,8 @@ class StrategicAgent(CaptureAgent):
                 nv = value + costs.get(q,1.0)
                 if nv < dist.get(q,1e12):
                     dist[q] = nv
+                    if parents is not None:
+                        parents[q] = p
                     first[q] = a if p == pos else first[p]
                     heappush(heap,(nv,q))
         return dist,first
@@ -305,7 +307,10 @@ class StrategicAgent(CaptureAgent):
                 if e.is_pacman and q is not None:
                     for p in self.home:
                         if self.d(p,q)<=1: costs[p]+=50
-        dist,first=self.search(pos,costs,legal)
+        use_route = 35 <= turns <= 254 and -8 <= score <= 3 and carrying < 6 and not recall
+        protection = min(state.get_agent_state(i).scared_timer for i in self.enemies)
+        parents = {} if use_route and protection >= 14 else None
+        dist,first=self.search(pos,costs,legal,parents=parents)
         gates=[g for g in self.gates if g in first]
         safe_gate=min(gates,key=lambda g:dist[g],default=None)
         danger=min((self.d(pos,g) for g,t in visible if t<=4),default=100)
@@ -333,6 +338,8 @@ class StrategicAgent(CaptureAgent):
         # Select a food cluster by travel cost, density, escape access and
         # separation from our teammate. Replan every turn, keep a mild target bonus.
         candidates=[]
+        ordinary_food=[]
+        capsule_choices=[]
         mate_attacking=mate in self.away or not self.primary
         for f in foods:
             if f not in first: continue
@@ -346,6 +353,9 @@ class StrategicAgent(CaptureAgent):
                     if self.d(g,exit_p)+t <= self.d(pos,f)+depth+2:
                         value+=min(16,2.0*depth)
             if self.home_dist[f]+self.d(pos,f)+2>turns: value+=40
+            ordinary_food.append((value, f))
+            if parents is not None:
+                value -= self.food_route_bonus(f, pos, parents, foods, costs, dist[f], turns)
             candidates.append((value,f))
         for c in caps:
             if c in first:
@@ -353,7 +363,11 @@ class StrategicAgent(CaptureAgent):
                 # Preserve a second capsule if protection is still ample.
                 fresh=shield>self.d(pos,c)+10
                 bonus=-3 if fresh else (12 if active else 5)
-                candidates.append((dist[c]+.15*self.home_dist[c]-bonus,c))
+                capsule_choices.append((dist[c]+.15*self.home_dist[c]-bonus,c))
+        if capsule_choices and min(capsule_choices) < min(ordinary_food, default=(float("inf"), None)):
+            candidates = capsule_choices
+        else:
+            candidates.extend(capsule_choices)
         if candidates:
             _,target=min(candidates)
             self.target=target
@@ -861,5 +875,33 @@ class ClosingCutMixin:
         return action
 
 
-class Candidate(ClosingCutMixin, CloseoutAttackMixin, TeamBeliefMixin, ContainmentMixin, FirstBankMixin, CapsuleOpeningMixin, StrategicAgent):
+class FoodRouteMixin:
+    """Reward pellets on the actual route and safe follow-up moves."""
+
+    route_pickup_weight = 2.4
+    route_followup_weight = 0.75
+    route_max_cost = 23.0
+
+    def food_route_bonus(self, goal, pos, parents, food, costs, distance, turns):
+        if distance > self.route_max_cost or distance + self.home_dist[goal] + 3 > turns:
+            return 0.0
+        route = {goal}
+        cell = goal
+        while cell in parents and parents[cell] != pos:
+            cell = parents[cell]
+            route.add(cell)
+        pickups = min(3, len(route & food) - 1)
+        next_pickups = 0
+        for _, first in self.graph[goal]:
+            if first in route or first not in self.away or costs[first] > 4:
+                continue
+            added = int(first in food)
+            if any(second not in route and second in food and costs[second] <= 4
+                   for _, second in self.graph[first]):
+                added += 1
+            next_pickups = max(next_pickups, added)
+        return pickups * self.route_pickup_weight + next_pickups * self.route_followup_weight
+
+
+class Candidate(FoodRouteMixin, ClosingCutMixin, CloseoutAttackMixin, TeamBeliefMixin, ContainmentMixin, FirstBankMixin, CapsuleOpeningMixin, StrategicAgent):
     pass
