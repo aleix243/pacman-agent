@@ -651,5 +651,215 @@ class TeamBeliefMixin:
         return {cell: weight / total for cell, weight in weights.items()}
 
 
-class Candidate(TeamBeliefMixin, ContainmentMixin, FirstBankMixin, CapsuleOpeningMixin, StrategicAgent):
+class CloseoutAttackMixin:
+    """Search for a legal trip that actually deposits by the last move."""
+
+    closeout_window = 20
+    closeout_pickup = True
+
+    def register_initial_state(self, state):
+        super().register_initial_state(state)
+        self.timed_interceptions = 0
+
+    def attack(self, state, pos, mate, legal, me, turns, score, recall):
+        default = super().attack(state, pos, mate, legal, me, turns, score, recall)
+        cargo = me.num_carrying
+        if not 1 <= turns <= self.closeout_window or len(legal) <= 1:
+            return default
+        if cargo:
+            if self.home_dist[pos] > turns or (cargo == 1 and score >= 3):
+                return default
+        elif not self.closeout_pickup or recall or not -3 <= score <= 0 or self.exit_dist.get(pos, self.home_dist[pos]) > turns:
+            return default
+        seek_food = self.closeout_pickup and not recall and score + cargo <= 0
+        result = self.closeout_search(state, pos, mate, legal, turns, cargo, seek_food, default)
+        if result is None:
+            return default
+        action, goal = result
+        self.target = goal
+        if action != default:
+            self.timed_interceptions += 1
+        return action
+
+    def closeout_search(self, state, pos, mate, legal, turns, cargo, seek_food, default):
+        capsules = set(self.get_capsules(state))
+        food = set(self.get_food(state).as_list()) if seek_food else set()
+        food = {cell: 1 << idx for idx, cell in enumerate(sorted(food))
+                if self.d(pos, cell) + self.home_dist[cell] <= turns}
+        if not cargo and not food:
+            return None
+        ghosts, hidden = self.threat(state)
+        radius = {cell: tuple((self.d(cell, location), timer) for location, timer in ghosts)
+                  for cell in self.away if self.d(pos, cell) + self.home_dist[cell] <= turns}
+        hidden_cost = {cell: sum(weight for p, weight in hidden if self.d(cell, p) <= 2)
+                       for cell in radius}
+        our_scare = state.get_agent_state(self.index).scared_timer
+        predators = [state.get_agent_position(i) for i in self.enemies if state.get_agent_state(i).is_pacman]
+        recent = Counter(self.recent)
+        legal = set(legal)
+        beam = {(pos, 0, False): (0.0, default)}
+        best = None
+        for step in range(1, turns + 1):
+            onward = {}
+            for (here, caught, shield), (cost, first) in beam.items():
+                for act, cell in self.graph[here]:
+                    if step == 1 and act not in legal:
+                        continue
+                    action = act if step == 1 else first
+                    if here in self.away and cell in self.home:
+                        picked = bin(caught).count('1')
+                        if cargo or picked:
+                            value = 2.85 * picked - cost - 0.37 * step
+                            result = (value, action == default, action, cell)
+                            if best is None or result > best:
+                                best = result
+                        continue
+                    if cell in self.away and (cell not in radius or self.home_dist[cell] + step > turns):
+                        continue
+                    if cell in self.home and step + self.exit_dist[cell] >= turns:
+                        continue
+                    power = shield or cell in capsules
+                    risk = 0.0
+                    if cell in self.away and not power:
+                        risk = hidden_cost[cell]
+                        for gap, timer in radius[cell]:
+                            if timer <= step + 1:
+                                risk += (15.0 if gap == 0 else 8.0 if gap == 1 else
+                                         3.2 if gap == 2 else 1.15 if gap == 3 else 0.0)
+                    if cell in self.home and our_scare > step and any(self.d(cell, p) <= 1 for p in predators):
+                        risk += 10.0
+                    next_caught = caught | food.get(cell, 0)
+                    conflict = 0.16 if next_caught != caught and mate in self.away and self.d(mate, cell) <= 2 else 0.0
+                    candidate = (cost + risk + conflict + (0.16 * recent[cell] if step <= 3 else 0), action)
+                    key = (cell, next_caught, power)
+                    old = onward.get(key)
+                    if old is None or ((candidate[0], candidate[1] != default, candidate[1])
+                                       < (old[0], old[1] != default, old[1])):
+                        onward[key] = candidate
+            if not onward:
+                break
+            if len(onward) > 46:
+                ranked = sorted(onward.items(), key=lambda item: (
+                    item[1][0] + 0.3 * self.home_dist[item[0][0]] - 2.85 * bin(item[0][1]).count('1'),
+                    item[0], item[1][1]))
+                onward = dict(ranked[:46])
+            beam = onward
+        if best is None or (not cargo and best[0] < -4.5):
+            return None
+        _, _, action, goal = best
+        return action, goal
+
+
+class ClosingCutMixin:
+    """Protect the lead by covering unavoidable cells on loaded return paths."""
+
+    cut_window = 54
+    cut_min_gain = 0.28
+
+    def register_initial_state(self, state):
+        super().register_initial_state(state)
+        self.cut_tables = {}
+        self.timed_interceptions = 0
+
+    def cut_paths(self, origin):
+        if origin not in self.cut_tables:
+            distances = {origin: 0}
+            paths = {origin: 1}
+            queue = deque([origin])
+            while queue:
+                cell = queue.popleft()
+                length = distances[cell] + 1
+                for _, other in self.graph[cell]:
+                    if other not in self.home:
+                        continue
+                    if other not in distances:
+                        distances[other] = length
+                        paths[other] = 0
+                        queue.append(other)
+                    if distances[other] == length:
+                        paths[other] += paths[cell]
+            self.cut_tables[origin] = distances, paths
+        return self.cut_tables[origin]
+
+    def choose_action(self, state):
+        default = super().choose_action(state)
+        now = state.data.timeleft
+        own = state.get_agent_state(self.index)
+        lead = self.get_score(state)
+        if now > self.cut_window * 4 or own.is_pacman or own.scared_timer or lead < 0:
+            return default
+        pos = state.get_agent_position(self.index)
+        ally = state.get_agent_position(self.mate)
+        mate = state.get_agent_state(self.mate)
+        if pos not in self.home:
+            return default
+
+        invaders = []
+        for i in self.enemies:
+            agent = state.get_agent_state(i)
+            point = state.get_agent_position(i)
+            if not agent.is_pacman or point not in self.home:
+                continue
+            if self.d(pos, point) <= 2:
+                return default
+            if agent.num_carrying:
+                invaders.append((i, point, agent.num_carrying))
+        if not invaders or sum(cargo for _, _, cargo in invaders) < max(lead, 2):
+            return default
+
+        legal = self.tactical_legal(state, pos, state.get_legal_actions(self.index), own)
+        moves = {a: q for a, q in self.graph[pos] if a in legal and q in self.home}
+        if Directions.STOP in legal:
+            moves[Directions.STOP] = pos
+        if not moves:
+            return default
+        ghost_routes = {a: self.cut_paths(q)[0] for a, q in moves.items()}
+        ally_routes = self.cut_paths(ally)[0] if ally in self.home and not mate.scared_timer else {}
+        ally_offset = (self.mate - self.index) % 4
+        capsules = set(self.get_capsules_you_are_defending(state))
+        values = Counter()
+        for index, point, cargo in invaders:
+            offset = (index - self.index) % 4
+            distance, paths = self.cut_paths(point)
+            fastest = min((distance[g] for g in self.gates if g in distance), default=999)
+            options = [g for g in self.gates if g in distance and distance[g] <= min(fastest + 3, 14)
+                       and offset + 4 * distance[g] < now]
+            if not options:
+                continue
+            weights = {g: 1 / (1 + distance[g] - fastest) ** 2 for g in options}
+            scale = min(9, cargo) / sum(weights.values())
+            for gate, weight in weights.items():
+                length = distance[gate]
+                to_gate, suffixes = self.cut_paths(gate)
+                coverage = Counter()
+                for cell, their_steps in distance.items():
+                    if not 1 <= their_steps <= length or cell in capsules:
+                        continue
+                    if their_steps + to_gate.get(cell, 999) != length:
+                        continue
+                    deadline = min(now, offset + 4 * their_steps)
+                    probability = paths[cell] * suffixes[cell] / paths[gate]
+                    ally_turns = ally_routes.get(cell, 999)
+                    ally_time = -1 if ally_turns == 0 else ally_offset + 4 * (ally_turns - 1)
+                    if ally_time < deadline and ally_turns <= 5:
+                        probability *= 0.52
+                    for action, steps in ghost_routes.items():
+                        travel = steps.get(cell, 999)
+                        if travel <= 6 and 4 * travel < deadline:
+                            value = probability / (1 + 0.27 * travel)
+                            coverage[action] = max(coverage[action], value)
+                for action, value in coverage.items():
+                    values[action] += value * weight * scale
+
+        action = max(moves, key=lambda a: (values[a], a == default, a))
+        if values[action] < 0.75 or values[action] <= values[default] + self.cut_min_gain:
+            return default
+        self.mode = 'defend'
+        self.returning = False
+        self.target = moves[action]
+        self.timed_interceptions += 1
+        return action
+
+
+class Candidate(ClosingCutMixin, CloseoutAttackMixin, TeamBeliefMixin, ContainmentMixin, FirstBankMixin, CapsuleOpeningMixin, StrategicAgent):
     pass
