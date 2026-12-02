@@ -16,7 +16,11 @@ STEPS = ((Directions.NORTH, 0, 1), (Directions.SOUTH, 0, -1),
 
 
 def create_team(first_index, second_index, is_red, **kwargs):
-    return [StrategicAgent(first_index, True), StrategicAgent(second_index, False)]
+    agents = [Candidate(first_index, True), Candidate(second_index, False)]
+    shared_belief = {}
+    for agent in agents:
+        agent.shared_belief = shared_belief
+    return agents
 
 
 def manhattan(a, b):
@@ -256,7 +260,7 @@ class StrategicAgent(CaptureAgent):
                     v=state.get_agent_position(i)
                     if v is not None: vals.append(self.d(p,v))
                     elif self.belief[i]: vals.append(sum(w*self.d(p,q) for q,w in self.belief[i].items()))
-                return (min(vals,default=10)+ (6 if agent.is_pacman else 0)
+                return (min(vals,default=10)+ (9 if agent.is_pacman else 0)
                         + 1.8*agent.num_carrying + min(12,agent.scared_timer)*.7)
             ours=responsibility(pos,me); theirs=responsibility(mate,other)
             defend=ours<theirs or (ours==theirs and not self.primary)
@@ -277,7 +281,7 @@ class StrategicAgent(CaptureAgent):
                 swap=self.d(pos,b)+self.d(mate,a)
                 invaders=[ordered[0] if own<swap or (own==swap and self.primary) else ordered[1]]
                 defend=True
-        if defend and me.scared_timer>8 and score<=0 and not me.num_carrying:
+        if defend and me.scared_timer>4 and score<=0 and not me.num_carrying:
             defend=False
         mode='defend' if defend else 'attack'
         if mode!=self.mode:
@@ -318,6 +322,8 @@ class StrategicAgent(CaptureAgent):
             if (carrying>=threshold or (carrying and turns<=self.home_dist[pos]+5)
                     or (carrying and len(foods)<=2) or recall): self.returning=True
             if carrying>=1 and danger<=2: self.returning=True
+            if self.bank_first(state, pos, turns, score, carrying, safe_gate, dist, shield):
+                self.returning = True
         if self.returning and safe_gate is not None:
             # A capsule can make an otherwise blocked retreat safe.
             usable=[c for c in caps if c in first and self.d(pos,c)<=3 and dist[c]<dist[safe_gate]*.65 and danger<5]
@@ -425,3 +431,225 @@ class StrategicAgent(CaptureAgent):
         choices=[(costs.get(q,100)+.5*self.recent.count(q),a) for a,q in self.graph[pos]
                  if a in legal and (not home_only or q in self.home)]
         return min(choices)[1] if choices else (Directions.STOP if Directions.STOP in legal else legal[0])
+
+
+class ContainmentMixin:
+    """Intercept short loaded return routes at interior junctions and crossings."""
+
+    containment_cargo = 4
+
+    def register_initial_state(self, state):
+        super().register_initial_state(state)
+        self.containment_distances = {}
+
+    def containment_home_distances(self, origin):
+        stored = self.containment_distances.get(origin)
+        if stored is not None:
+            return stored
+        distances = {origin: 0}
+        queue = deque([origin])
+        while queue:
+            cell = queue.popleft()
+            for _, neighbor in self.graph[cell]:
+                if neighbor in self.home and neighbor not in distances:
+                    distances[neighbor] = distances[cell] + 1
+                    queue.append(neighbor)
+        self.containment_distances[origin] = distances
+        return distances
+
+    def defend(self, state, pos, legal, invaders, me):
+        if me.scared_timer or not invaders:
+            return super().defend(state, pos, legal, invaders, me)
+        threats = []
+        for enemy in invaders:
+            location = state.get_agent_position(enemy)
+            if location not in self.home:
+                continue
+            if self.d(pos, location) <= 3:
+                return super().defend(state, pos, legal, invaders, me)
+            cargo = state.get_agent_state(enemy).num_carrying
+            if cargo >= self.containment_cargo:
+                threats.append((location, cargo))
+        if not threats:
+            return super().defend(state, pos, legal, invaders, me)
+
+        reachable, first = self.search(pos, {}, legal, home_only=True)
+        blocks = {cell: distance for cell, distance in reachable.items() if distance <= 6}
+        mate = state.get_agent_position(self.mate)
+        partner = state.get_agent_state(self.mate)
+        partner_dist = (self.containment_home_distances(mate)
+                        if not partner.is_pacman and not partner.scared_timer and mate in self.home else {})
+        values = Counter()
+        owned_capsules = set(self.get_capsules_you_are_defending(state))
+        remaining = (state.data.timeleft + 3) // 4
+        for location, cargo in threats:
+            from_invader = self.containment_home_distances(location)
+            exits = [(from_invader[gate], gate) for gate in self.gates if gate in from_invader]
+            exits.sort()
+            if not exits:
+                continue
+            quickest = exits[0][0]
+            routes = [(distance, target, 1.0 / (1 + distance - quickest)) for distance, target in exits
+                      if distance + 1 < remaining and distance <= min(quickest + 3, 10)]
+            routes.extend((from_invader[cap], cap, 0.65) for cap in sorted(owned_capsules)
+                          if 2 <= from_invader.get(cap, 999) <= min(6, remaining - 1))
+            weight_sum = sum(w for _, _, w in routes)
+            for length, target, weight in routes:
+                to_goal = self.containment_home_distances(target)
+                for block, our_turns in blocks.items():
+                    their_turns = from_invader.get(block, 999)
+                    if their_turns < max(1, our_turns) or their_turns > length:
+                        continue
+                    if their_turns + to_goal.get(block, 999) != length:
+                        continue
+                    if block == target and target in owned_capsules:
+                        continue
+                    overlap = 0.45 if partner_dist.get(block, 999) < our_turns else 1.0
+                    leverage = 1.0 if block == target or len(self.graph[block]) <= 2 else 0.78
+                    values[block] += overlap * leverage * cargo * weight / weight_sum
+        if not values:
+            return super().defend(state, pos, legal, invaders, me)
+
+        goal = max(values, key=lambda cell: (values[cell] / (1.0 + 0.22 * blocks[cell]), -blocks[cell], cell))
+        if values[goal] / (1.0 + 0.22 * blocks[goal]) < 1.05:
+            return super().defend(state, pos, legal, invaders, me)
+        self.target = goal
+        if goal in first:
+            return first[goal]
+        if Directions.STOP in legal:
+            return Directions.STOP
+        return super().defend(state, pos, legal, invaders, me)
+
+
+class FirstBankMixin:
+    """Take the first safe deposit before filling an entire opening load."""
+
+    first_bank_min = 3
+
+    def bank_first(self, state, pos, turns, score, carrying, safe_gate, dist, shield):
+        if not 225 <= turns <= 291 or score > 1 or carrying < self.first_bank_min or safe_gate is None:
+            return False
+        if shield > 10 or any(state.get_agent_state(i).num_returned for i in self.get_team(state)):
+            return False
+        distance = self.home_dist[pos]
+        if not 1 <= distance <= 7:
+            return False
+        return dist[safe_gate] <= distance + 3.5
+
+
+class CapsuleOpeningMixin:
+    """Prioritise an early capsule when one teammate has a viable approach."""
+
+    capsule_opening_turns = 255
+    capsule_opening_detour = 6
+
+    def attack(self, state, pos, mate, legal, me, turns, score, recall):
+        if (not recall and not me.num_carrying and turns >= self.capsule_opening_turns
+                and not self.returning):
+            action = self.opening_capsule_action(state, pos, mate, legal)
+            if action is not None:
+                return action
+        return super().attack(state, pos, mate, legal, me, turns, score, recall)
+
+    def opening_capsule_action(self, state, pos, mate, legal):
+        capsules = set(self.get_capsules(state))
+        if not capsules:
+            return None
+        foes = [state.get_agent_state(i) for i in self.enemies]
+        if all(agent.scared_timer > 8 for agent in foes):
+            return None
+        if all(agent.is_pacman for agent in foes):
+            return None
+
+        visible, hidden = self.threat(state)
+        candidates = []
+        food = self.get_food(state).as_list()
+        for cap in capsules:
+            approach = self.d(pos, cap)
+            partner = self.d(mate, cap)
+            if approach > 17 or approach > partner + (1 if self.primary else -1):
+                continue
+            bank_in = self.home_dist[cap]
+            nearby = sum(self.d(f, cap) <= 5 for f in food)
+            if nearby < 3 or approach + bank_in > 27:
+                continue
+            candidates.append((cap, approach, nearby, bank_in))
+        if not candidates:
+            return None
+
+        costs = self.risks(state, pos, capsules, visible, hidden, 0)
+        dist, first = self.search(pos, costs, legal)
+        choices = [(dist[cap] + 0.24 * bank_in - 0.45 * min(nearby, 7), cap)
+                   for cap, approach, nearby, bank_in in candidates if cap in first
+                   and dist[cap] <= approach + self.capsule_opening_detour]
+        if not choices:
+            return None
+        _, self.target = min(choices)
+        return first[self.target]
+
+
+class TeamBeliefMixin:
+    """Share the last legal observation and advance it by the intervening plies."""
+
+    use_shared_ghost_belief = False
+
+    def track(self, state, pos, mate, now):
+        super().track(state, pos, mate, now)
+        previous = self.shared_belief.get('observation')
+        current = {}
+        food = self.prev_food
+        distances = state.get_agent_distances()
+        elapsed = previous[0] - now if previous else -1
+        valid = previous and 1 <= elapsed <= 4 and (previous[1] + elapsed) % 4 == self.index
+        moved = Counter((previous[1] + ply) % 4 for ply in range(elapsed)) if valid else Counter()
+        missing = previous[2] - food if valid else set()
+        for i in self.enemies:
+            enemy = state.get_agent_state(i)
+            estimate = self.belief[i]
+            if valid and state.get_agent_position(i) is None:
+                was, old_carry, returned = previous[3][i]
+                possible = self.home if enemy.is_pacman else self.away
+                prior = dict(was)
+                for _ in range(moved[i]):
+                    propagated = Counter()
+                    for cell, mass in prior.items():
+                        neighbors = [v for _, v in self.graph.get(cell, ())] + [cell]
+                        for next_cell in neighbors:
+                            propagated[next_cell] += mass / len(neighbors)
+                    prior = propagated
+                if (old_carry > enemy.num_carrying and old_carry > 0
+                        and returned == enemy.num_returned):
+                    spawn = state.get_initial_agent_position(i)
+                    prior[spawn] = prior.get(spawn, 0) + 1
+                observed = None
+                if elapsed == 2 and moved[i] == 1 and len(missing) == 1 and enemy.num_carrying > old_carry:
+                    observed = next(iter(missing))
+                estimate = self.team_posterior(state, pos, mate, i, possible, distances, prior, observed)
+                if not estimate:
+                    estimate = self.belief[i]
+                if enemy.is_pacman or self.use_shared_ghost_belief:
+                    self.belief[i] = estimate
+            current[i] = estimate, enemy.num_carrying, enemy.num_returned
+        self.shared_belief['observation'] = now, self.index, food, current
+
+    def team_posterior(self, state, pos, mate, enemy, side, distances, prior, observed):
+        eligible = {}
+        for cell in side:
+            distance = manhattan(pos, cell)
+            if distance <= 5 or manhattan(mate, cell) <= 5:
+                continue
+            likelihood = state.get_distance_prob(distance, distances[enemy]) if distances else 1
+            if likelihood:
+                eligible[cell] = likelihood
+        if not eligible:
+            return {}
+        if observed in eligible:
+            return {observed: 1.0}
+        floor = 0.015 / len(eligible)
+        weights = {cell: likelihood * (prior.get(cell, 0) + floor) for cell, likelihood in eligible.items()}
+        total = sum(weights.values())
+        return {cell: weight / total for cell, weight in weights.items()}
+
+
+class Candidate(TeamBeliefMixin, ContainmentMixin, FirstBankMixin, CapsuleOpeningMixin, StrategicAgent):
+    pass
