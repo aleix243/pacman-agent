@@ -1,17 +1,17 @@
 # Team Information
 
-**Course:** 24304(COMPROVAR NO SE) - Artificial Intelligence
+**Course:** 24304 - Artificial Intelligence
 
 **Semester:** Semester 1, 2026
 
-**Instructor:** _[name of your instructor]_
+**Instructor:** Ahana
 
-**Team name:** _[replace this with team name in plan text]_
+**Team name:** THE WINNERS
 
 **Team members:**
 
-* 251283 - Aleix Alemany Roma - aleix.alemany01@estudiant.upf.edu - Student Github id
-* Student 2's Student number - Full Name - Student email - Student Github id
+* 251283 - Aleix Alemany Roma - aleix.alemany01@estudiant.upf.edu - aleix243
+* 277215 - Irene Auddino -  irene.auddino01@estudiant.upf.edu
 
 
 Replace the lines above with the correct details of members. Delete or add lines as needed.
